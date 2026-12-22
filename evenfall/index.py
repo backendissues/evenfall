@@ -25,8 +25,10 @@ create index if not exists chunks_ts on chunks(ts);
 create index if not exists chunks_pk on chunks(project, kind);
 create index if not exists chunks_src on chunks(src, id);
 create index if not exists chunks_tuid on chunks(tuid);
+create index if not exists chunks_session on chunks(session, kind, ts);
 """
-SYS_PREFIXES = ("<system-reminder", "<command-", "<local-command", "Caveat:", "<task-notification")
+SYS_PREFIXES = ("<system-reminder", "<command-", "<local-command", "Caveat:", "<task-notification", "<bash-stdout", "<bash-stderr",
+                "[Request interrupted by user", "This session is being continued from a previous conversation")
 KIND_WEIGHT = {"user": 1.0, "assistant": 1.0, "error": 0.9, "call": 0.8, "think": 0.8, "result": 0.7, "sys": 0.3}
 STOP = set("the a an and or of to in on for is are was were be been it this that with as at by from we you i me my "
            "our not no do does did can could should would will just so if then than but what why how when where which "
@@ -56,6 +58,17 @@ def _flat(content) -> str:
     return ""
 
 
+def typed_by_user(d: dict, text: str) -> bool:
+    """False for 'user' records the person did not write: subagent prompts, compaction summaries, notifications, scripted `claude -p` runs.
+    Older transcripts have no origin field, so the text prefixes stay as a fallback."""
+    origin = (d.get("origin") or {}).get("kind")
+    if d.get("isMeta") or d.get("isSidechain") or d.get("isCompactSummary") or (origin and origin != "human"):
+        return False
+    if d.get("promptSource") == "sdk" and origin != "human":
+        return False
+    return not text.lstrip().startswith(SYS_PREFIXES)
+
+
 def chunks_from(d: dict):
     t = d.get("type")
     msg = d.get("message") or {}
@@ -63,7 +76,7 @@ def chunks_from(d: dict):
     out = []
 
     def user_text(s):
-        return ("sys" if d.get("isMeta") or s.lstrip().startswith(SYS_PREFIXES) else "user", _clip(s, 6000, 1500))
+        return ("user" if typed_by_user(d, s) else "sys", _clip(s, 6000, 1500))
 
     if t == "user":
         if isinstance(c, str):

@@ -3,7 +3,7 @@ import os
 import sys
 import time
 
-from . import config, index, ingest, wal
+from . import _compat, config, index, ingest, wal
 
 
 def _fmt_hit(r) -> str:
@@ -44,6 +44,12 @@ def cmd_sync(a):
     i = index.index_all(db)
     from . import brief
     brief.build_all(db)
+    if a.scheduled:
+        if not s["lines"] and not i["events"]:
+            return                                           # runs every minute: log only the passes that did something
+        log = config.STATE / "launchd.log"
+        if log.exists() and log.stat().st_size > hooks.ERR_LOG_MAX:
+            _compat.replace(log, config.STATE / "launchd.log.1")
     print({"ingest": {k: v for k, v in s.items() if k != "redactions"}, "redactions": s["redactions"], "index": i,
            "seconds": round(time.time() - t, 2)})
 
@@ -178,7 +184,7 @@ def cmd_on(a):
 
 def cmd_hook(a):
     from . import hooks
-    {"start": hooks.hook_start, "sync": hooks.hook_sync, "end": lambda: hooks.hook_sync(final=True)}[a.event]()
+    {"start": hooks.hook_start, "sync": hooks.hook_sync, "end": lambda: hooks.hook_sync(final=True), "nudge": hooks.hook_nudge}[a.event]()
 
 
 def cmd_watch(a):
@@ -187,10 +193,12 @@ def cmd_watch(a):
 
 
 def cmd_rebuild(a):
+    from . import brief
     for suffix in ("", "-wal", "-shm"):
         p = str(config.DB_PATH) + suffix
         if os.path.exists(p):
             os.remove(p)
+    (config.STATE / "briefs" / brief.STAMPS).unlink(missing_ok=True)      # row ids start over, so the old stamps mean nothing
     cmd_index(a)
 
 
@@ -263,7 +271,7 @@ def main(argv=None):
     sp.add_parser("verify").set_defaults(fn=cmd_verify)
     sp.add_parser("rebuild").set_defaults(fn=cmd_rebuild)
     h = sp.add_parser("hook")
-    h.add_argument("event", choices=["start", "sync", "end"])
+    h.add_argument("event", choices=["start", "sync", "end", "nudge"])
     h.set_defaults(fn=cmd_hook)
     sp.add_parser("watch").set_defaults(fn=cmd_watch)
     ins = sp.add_parser("install", help="install the Claude Code hooks, or the optional scheduled catch-up (launchd on macOS, Task Scheduler on Windows)")

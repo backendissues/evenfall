@@ -79,6 +79,14 @@ def classify(tool: str, rest: str):
     return False, "", ""
 
 
+def requests_before(db, src, cid, session, ts, k=3):
+    """The user's last k messages before an action, newest first: [(id, ts, text)]. A subagent's transcript holds none,
+    so its actions are tied to what the user had asked in the parent session."""
+    rows = db.execute("select id, ts, text from chunks where src=? and id<? and kind='user' order by id desc limit ?", (src, cid, k)).fetchall()
+    return rows or db.execute("select id, ts, text from chunks where session=? and ts<=? and kind='user' and src!=? order by ts desc, id desc limit ?",
+                              (session, ts, src, k)).fetchall()
+
+
 def build(db) -> int:
     db.executescript(SCHEMA)
     # settle rows whose result had not been indexed yet
@@ -100,9 +108,10 @@ def build(db) -> int:
             continue
         res = db.execute("select err, head from results where tuid=?", (tuid,)).fetchone()
         status, perm = _status(res) if res else ("pending", "")
-        users = [u for (u,) in db.execute("select id from chunks where src=? and id<? and kind='user' order by id desc limit 3", (src, cid)).fetchall()]
-        req_id = users[0] if users else None
-        lo = users[-1] if users else 0          # reasoning window: back to the third-latest user message
+        users = requests_before(db, src, cid, session, ts)
+        req_id = users[0][0] if users else None
+        own = db.execute("select id from chunks where src=? and id<? and kind='user' order by id desc limit 1 offset 2", (src, cid)).fetchone()
+        lo = own[0] if own else 0               # reasoning window: back to the third-latest user message in this transcript
         texts = [t for (t,) in db.execute("select text from chunks where src=? and kind='assistant' and id>? and id<? order by id desc limit 2",
                                           (src, lo, cid)).fetchall()][::-1]
         rationale = " ¶ ".join(t.strip() for t in texts)[:900]
@@ -154,7 +163,7 @@ def trace(db, lid: int) -> str:
         return "no ledger entry with id %d (use `evenfall actions <words>` to list ids)" % lid
     _id, ts, session, tool, op, summary, status, perm, req_id, rationale, why, head = r
     src = db.execute("select src from chunks where id=?", (_id,)).fetchone()[0]
-    users = db.execute("select id, ts, text from chunks where src=? and id<? and kind='user' order by id desc limit 3", (src, _id)).fetchall()
+    users = requests_before(db, src, _id, session, ts)
     out = ["ACTION  [%d] %s  %s  %s" % (_id, ts[:19].replace("T", " "), tool, status.upper()), "        " + summary]
     out.append("YOUR LAST MESSAGES BEFORE THIS (newest first):")
     for uid, uts, utext in users:

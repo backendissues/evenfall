@@ -10,7 +10,7 @@ from pathlib import Path
 from . import _compat, config, wal
 
 SETTINGS = Path(config._env("SETTINGS") or Path.home() / ".claude" / "settings.json")
-EVENTS = ("SessionStart", "PreCompact", "SessionEnd")
+EVENTS = ("SessionStart", "PreCompact", "SessionEnd", "UserPromptSubmit")
 LAG_WARN, LAG_FAIL = 300, 1800            # seconds a transcript can run ahead of the archive
 
 

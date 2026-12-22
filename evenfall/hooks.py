@@ -107,6 +107,54 @@ def hook_sync(final: bool = False) -> None:
         _fail("hook sync")
 
 
+CLEAR_AT = 150_000          # context tokens at which we say "clear now"; EVENFALL_CLEAR_AT overrides, 0 turns the nudge off
+CLEAR_STEP = 100_000        # after the first nudge, repeat every this many tokens
+
+
+def context_tokens(transcript) -> int:
+    """Context size of the last model call: input + cache reads + cache writes. Reads only the file's tail, so it stays fast."""
+    try:
+        with open(transcript, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 400_000))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+        for ln in reversed(lines):
+            if '"usage"' not in ln:
+                continue
+            try:
+                u = (json.loads(ln).get("message") or {}).get("usage")
+            except Exception:
+                continue
+            if isinstance(u, dict):
+                return sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    except Exception:
+        pass
+    return 0
+
+
+def hook_nudge() -> None:
+    """UserPromptSubmit: once the session context passes CLEAR_AT, tell the user (not the model) that /clear is safe. Repeats every CLEAR_STEP."""
+    try:
+        payload = _stdin_json()
+        if disabled():
+            return
+        limit = int(os.environ.get("EVENFALL_CLEAR_AT", CLEAR_AT))
+        sid = payload.get("session_id")
+        if limit <= 0 or not sid or not payload.get("transcript_path"):
+            return
+        n = context_tokens(payload["transcript_path"])
+        mark = config.STATE / "nudged" / sid
+        done = int(mark.read_text()) if mark.exists() else 0
+        if n < limit or n < done + (CLEAR_STEP if done else 0):
+            return
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.write_text(str(n))
+        sys.stdout.write(json.dumps({"systemMessage": "evenfall: this session is at about %dk tokens of context, and every message re-reads all of it. "
+                                     "If the current task is done, run /clear. Nothing is lost: evenfall keeps this session and the next one can look it up." % (n // 1000)}))
+    except Exception:
+        _fail("hook nudge")
+
+
 def _code_mtime(d: str) -> float:
     try:
         return max(os.stat(os.path.join(d, f)).st_mtime for f in os.listdir(d) if f.endswith(".py"))

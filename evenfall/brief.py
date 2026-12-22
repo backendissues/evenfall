@@ -1,5 +1,6 @@
 """Project cards. Built after each index pass and cached, so SessionStart only has to print a file."""
 import collections
+import json
 import os
 import re
 import shlex
@@ -31,6 +32,7 @@ DOMAIN = re.compile(r"\b((?:[a-z0-9][a-z0-9-]{1,40}\.)+(?:com|in|io|net|org|onli
 NOISE = {"github.com", "anthropic.com", "claude.ai", "claude.com", "example.com", "google.com", "npmjs.com", "wikimedia.org", "commons.wikimedia.org", "gmail.com",
          "python.org", "w3.org", "schema.org", "googleapis.com", "gstatic.com", "mozilla.org", "apple.com"}
 CARD_BUDGET = 5200
+STAMPS = "_stamps.json"          # what each cached card was built from
 
 HINT = ("Session memory (evenfall) is installed and holds every past session on this machine. Before asking the user "
         "where something is or how it was done, query it:\n"
@@ -70,7 +72,7 @@ def _bash_cmd(text: str) -> str:
 
 def _unescape(raw: str) -> str:
     try:
-        return __import__("json").loads('"' + raw + '"')
+        return json.loads('"' + raw + '"')
     except ValueError:
         return raw
 
@@ -123,13 +125,13 @@ def build_project(db, project: str) -> str:
             lines.append("- %s %s x%d, last %s: %s" % (tool.split("__")[-1] if tool.startswith("mcp__") else tool, op, c, ts[:10], _clip(ex or "", 140)))
         lines.append("")
 
-    ext = q("select l.id, l.ts, l.status, l.tool, l.op, l.summary, l.why, l.src from ledger l where l.project=? and l.op not like 'local:%' "
+    ext = q("select l.id, l.ts, l.status, l.tool, l.op, l.summary, l.why, l.request_id from ledger l where l.project=? and l.op not like 'local:%' "
             "and l.tool not in ('Write','Edit','NotebookEdit') order by l.ts desc limit 5", (project,)).fetchall()
     edits = q("select l.id, l.ts, l.summary from ledger l where l.project=? and l.tool in ('Write','Edit','NotebookEdit') order by l.ts desc limit 3", (project,)).fetchall()
     if ext or edits:
         lines.append("Last state-changing actions (evenfall trace <id> shows why):")
-        for lid, ts, st, tool, op, summ, why, src in ext:
-            req = q("select text from chunks where src=? and id<? and kind='user' and length(text) >= 25 order by id desc limit 1", (src, lid)).fetchone()
+        for lid, ts, st, tool, op, summ, why, rid in ext:
+            req = q("select text from chunks where id=?", (rid,)).fetchone()
             because = ("why: " + why) if why else ("asked: " + req[0] if req else "")
             lines.append("- [%d] %s %s %s: %s | %s" % (lid, ts[:10], st, op or tool, _clip(summ, 90), _clip(because, 100)))
         if edits:
@@ -160,15 +162,25 @@ def build_project(db, project: str) -> str:
 
 
 def build_all(db) -> int:
+    """Rebuild the cards whose project gained events since its card was written (or whose code changed). Returns how many."""
     d = config.STATE / "briefs"
     d.mkdir(parents=True, exist_ok=True)
-    projects = [p for (p,) in db.execute("select project from events group by project order by max(ts) desc")]
+    code = max(p.stat().st_mtime for p in Path(__file__).parent.glob("*.py"))
+    now = {p: [n, code] for p, n in db.execute("select project, max(rowid) from events group by project")}
+    try:
+        done = json.loads((d / STAMPS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        done = {}
+    projects = [p for p in now if done.get(p) != now[p] or not (d / (p + ".txt")).exists()]
+    if not projects:
+        return 0
     for p in projects:
         (d / (p + ".txt")).write_text(build_project(db, p), encoding="utf-8")
     idx = ["Projects with history (newest first):"]
     for p, n, last in db.execute("select project, count(*), max(ts) from events where side=0 group by project order by max(ts) desc limit 12"):
         idx.append("- %s  %d events, last %s" % (p.replace(config.HOME_KEY + "-", "~/"), n, (last or "")[:10]))
     (d / "_all.txt").write_text("\n".join(idx), encoding="utf-8")
+    (d / STAMPS).write_text(json.dumps(now), encoding="utf-8")
     return len(projects)
 
 
@@ -236,7 +248,7 @@ def show(cwd: str) -> str:
     notes = []
     try:
         db = index.connect()
-        notes = [doctor.card_warning(db), handoff.staleness_line(db, (cwd + " " + " ".join(hit)).lower())]
+        notes = [doctor.card_warning(db), handoff.staleness_line(db, cwd + " " + " ".join(hit), cwd)]
         db.close()
     except Exception:
         pass

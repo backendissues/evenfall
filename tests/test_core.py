@@ -1,13 +1,15 @@
+import io
 import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from evenfall import brief, config, design, doctor, handoff, hooks, index, ingest, ledger, prefs, shell, wal  # noqa: E402
+from evenfall import brief, cli, config, design, doctor, handoff, hooks, index, ingest, installer, ledger, prefs, shell, wal  # noqa: E402
 from evenfall import redact as redact_mod  # noqa: E402
 from evenfall.redact import redact, redact_line  # noqa: E402
 
@@ -464,6 +466,83 @@ class HandoffTests(Base):
         self.assertIn("No outward-facing actions", handoff.draft(self.db, "nothing-here"))
 
 
+    def test_work_run_from_a_parent_folder_is_noticed(self):
+        self.assertEqual(handoff.behind(self.db, "/tmp/proj"), [("project_acme_portal.md", 7)])      # the sessions started in /tmp/proj
+        self.assertEqual(handoff.behind(self.db, "/tmp/elsewhere"), [])
+
+    def test_memories_sharing_a_first_word_do_not_count_the_same_actions(self):
+        bot = config.MEMORY_DIR / "project_acme_chatbot.md"
+        bot.write_text("x")
+        self.assertEqual(sorted(k for k, _p, _m in handoff.memories()), ["acme", "chatbot"])
+        write_src("b.jsonl", [tool_use("c1", "Bash", {"command": "cd ~/acme && git add chatbot && git push"}), tool_result("c1", "ok"),
+                              tool_use("c2", "Bash", {"command": "curl -X POST https://news.acme.in/x"}), tool_result("c2", "ok"),
+                              tool_use("c3", "mcp__acme__deploy_run", {"site": "other"}), tool_result("c3", "ok")])
+        ingest.ingest_all(); index.index_all(self.db)
+        since = "2026-11-01T00:00:00"
+        self.assertEqual(len(handoff._since_rows(self.db, "chatbot", since)), 1)
+        self.assertEqual(len(handoff._since_rows(self.db, "acme", since)), 7)      # not the chatbot push, the subdomain or the service name
+
+
+class AuthorshipTests(Base):
+    """Only what the person typed may be kept as a user message."""
+
+    def rec(self, text, ts="2026-11-06T10:00:00.000Z", **extra):
+        return json.dumps(dict(json.loads(line("user", text, ts=ts)), **extra))
+
+    def test_only_typed_messages_count_as_the_user(self):
+        kind = lambda text, **x: index.chunks_from(json.loads(self.rec(text, **x)))[0][0]
+        self.assertEqual(kind("try both"), "user")                                               # old transcripts: no origin field
+        self.assertEqual(kind("try both", origin={"kind": "human"}, promptSource="typed"), "user")
+        self.assertEqual(kind("from the desktop app", origin={"kind": "human"}, promptSource="sdk"), "user")
+        self.assertEqual(kind("check the header menu", isSidechain=True), "sys")
+        self.assertEqual(kind("a summary", isCompactSummary=True), "sys")
+        self.assertEqual(kind("This session is being continued from a previous conversation that ran out"), "sys")
+        self.assertEqual(kind("[Request interrupted by user]"), "sys")
+        self.assertEqual(kind("a task finished", origin={"kind": "task-notification"}), "sys")
+        self.assertEqual(kind("Update the memory file", promptSource="sdk"), "sys")
+
+    def test_short_reply_and_subagent_actions_link_to_the_real_request(self):
+        push = {"command": "cd ~/acme && git push"}
+        write_src("s1.jsonl", [self.rec("please ship the new header to the site"), self.rec("a long compaction summary of earlier work", isCompactSummary=True),
+                               self.rec("try both"), tool_use("m1", "Bash", push), tool_result("m1", "ok")])
+        write_src("s1/subagents/agent-1.jsonl", [self.rec("add a red header button please", ts="2026-11-06T10:05:00.000Z", isSidechain=True),
+                                                 json.dumps(dict(json.loads(tool_use("a1", "Bash", push)), isSidechain=True, timestamp="2026-11-06T10:06:00.000Z"))])
+        ingest.ingest_all()
+        db = index.connect(); index.index_all(db); brief.build_all(db)
+        asked = [t for (t,) in db.execute("select c.text from ledger l join chunks c on c.id=l.request_id")]
+        self.assertEqual(asked, ["try both", "try both"])
+        self.assertEqual(db.execute("select count(*) from design_rules where text like '%red header%'").fetchone()[0], 0)
+        self.assertIn("asked: try both", (config.STATE / "briefs" / "-tmp-proj.txt").read_text(encoding="utf-8"))
+
+
+class IdleSyncTests(Base):
+    def test_cards_are_rebuilt_only_when_their_project_changed(self):
+        write_src("a.jsonl", [line("user", "hello there")])
+        ingest.ingest_all()
+        db = index.connect(); index.index_all(db)
+        self.assertEqual(brief.build_all(db), 1)
+        self.assertEqual(brief.build_all(db), 0)
+        write_src("b.jsonl", [line("user", "another message", sess="s2")])
+        ingest.ingest_all(); index.index_all(db)
+        self.assertEqual(brief.build_all(db), 1)
+        self.assertIn("another message", (config.STATE / "briefs" / "-tmp-proj.txt").read_text(encoding="utf-8"))
+
+
+    def test_scheduled_sync_logs_only_real_work_and_rotates_its_log(self):
+        def run():
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out), self.assertRaises(SystemExit) as end:
+                cli.main(["sync", "--scheduled"])
+            self.assertFalse(end.exception.code)
+            return out.getvalue()
+        write_src("a.jsonl", [line("user", "hello there")])
+        config.STATE.mkdir(parents=True, exist_ok=True)
+        (config.STATE / "launchd.log").write_text("x" * (hooks.ERR_LOG_MAX + 1))
+        self.assertIn("'lines': 1", run())
+        self.assertTrue((config.STATE / "launchd.log.1").exists())
+        self.assertEqual(run(), "")
+
+
 class SafetyTests(Base):
     def setUp(self):
         super().setUp()
@@ -504,10 +583,32 @@ class SafetyTests(Base):
         cfg = self.root / "settings.json"
         doctor.SETTINGS = cfg
         cfg.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": brief.BIN + " hook start"}]}]}}))
-        self.assertEqual(doctor.hooks_installed(), ["PreCompact", "SessionEnd"])
+        self.assertEqual(doctor.hooks_installed(), ["PreCompact", "SessionEnd", "UserPromptSubmit"])
         hk = {ev: [{"hooks": [{"type": "command", "command": brief.BIN + " hook x"}]}] for ev in doctor.EVENTS}
         cfg.write_text(json.dumps({"hooks": hk, "cleanupPeriodDays": 3650}))
         self.assertEqual(doctor.hooks_installed(), [])
+
+    def test_nudge_speaks_once_past_the_limit_and_again_after_the_step(self):
+        t = self.root / "t.jsonl"
+        def usage(n):
+            t.write_text(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 2, "cache_read_input_tokens": n, "cache_creation_input_tokens": 0}}}) + "\n")
+        def run(n):
+            usage(n)
+            out = io.StringIO()
+            with mock.patch("sys.stdin", io.StringIO(json.dumps({"session_id": "s1", "transcript_path": str(t)}))), mock.patch("sys.stdout", out):
+                hooks.hook_nudge()
+            return out.getvalue()
+        self.assertEqual(run(100_000), "")
+        self.assertIn("/clear", run(160_000))
+        self.assertEqual(run(170_000), "")                                  # already told
+        self.assertIn("/clear", run(270_000))                               # a further step on
+
+    def test_install_keeps_other_hooks_that_share_a_group(self):
+        cfg = self.root / "s2.json"
+        cfg.write_text(json.dumps({"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": brief.BIN + " hook end"}, {"type": "command", "command": "/x/mine.sh"}]}]}}))
+        installer.install_hooks(cfg); installer.install_hooks(cfg)
+        cmds = [h["command"] for g in json.loads(cfg.read_text())["hooks"]["SessionEnd"] for h in g["hooks"]]
+        self.assertIn("/x/mine.sh", cmds); self.assertEqual(sum(brief.is_hook_command(c) for c in cmds), 1)
 
     def test_lag_is_measured_against_the_newest_transcript(self):
         db = index.connect()
@@ -598,7 +699,7 @@ class WindowsPortabilityTests(Base):
         cfg = self.root / ".claude" / "settings.json"
         installer.install_hooks(cfg)                                               # no settings file yet: created
         d = json.loads(cfg.read_text(encoding="utf-8"))
-        self.assertEqual(sorted(d["hooks"]), ["PreCompact", "SessionEnd", "SessionStart"])
+        self.assertEqual(sorted(d["hooks"]), ["PreCompact", "SessionEnd", "SessionStart", "UserPromptSubmit"])
         other = {"hooks": [{"type": "command", "command": "/usr/bin/other-tool run"}]}
         old = {"hooks": [{"type": "command", "command": "/old/place/evenfall/bin/evenfall hook start"}]}
         cfg.write_text(json.dumps({"model": "x", "hooks": {"SessionStart": [other, old]}}), encoding="utf-8")

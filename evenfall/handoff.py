@@ -2,6 +2,7 @@
 
 evenfall drafts, Claude approves and writes the project memory file; nothing here writes to the memory directory.
 """
+import collections
 import re
 from datetime import datetime, timezone
 
@@ -17,9 +18,15 @@ def _front(text: str, key: str) -> str:
     return m.group(1).strip().strip('"') if m else ""
 
 
+def _words(p) -> list:
+    return [w for w in re.split(r"[_-]+", p.stem[len("project_"):].lower()) if w and w not in GENERIC]
+
+
 def memories() -> list:
-    """[(keyword, path, modified_utc_iso)] for every project_*.md; the keyword is the first word of its slug (acme, evenfall...)."""
+    """[(keyword, path, modified_utc_iso)] for every project_*.md. The keyword is the first word of its slug (acme, evenfall...),
+    or the second when another memory shares the first (acme_site keeps acme, acme_chatbot becomes chatbot)."""
     out = []
+    firsts = collections.Counter()
     try:
         files = sorted(config.MEMORY_DIR.glob("project_*.md"))
     except OSError:
@@ -27,42 +34,51 @@ def memories() -> list:
     for p in files:
         try:
             text = p.read_text(encoding="utf-8")
-            slug = p.stem[len("project_"):]
-            words = [w for w in re.split(r"[_-]+", slug) if w and w not in GENERIC]
+            words = _words(p)
             if not words:
                 continue
+            firsts[words[0]] += 1
             file_mod = datetime.fromtimestamp(p.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             mod = max(_front(text, "modified")[:19] + "Z" if _front(text, "modified") else "", file_mod)   # a hand edit counts as much as a tool write
-            out.append((words[0].lower(), p, mod))
+            out.append((words, p, mod))
         except OSError:
             continue
+    return [(w[1] if firsts[w[0]] > 1 and len(w) > 1 else w[0], p, mod) for w, p, mod in out]
+
+
+def _since_rows(db, keyword: str, since: str, project: str = ""):
+    """Outward-facing actions (not local file edits) whose text names the keyword as a whole word, oldest first.
+    The project folder is not used to match: work on one product often happens in sessions started from another folder.
+    `project` keeps only actions from sessions started in that folder."""
+    kw = keyword.lower()
+    named = lambda w: re.compile(r"(?<![a-z0-9])(?<![a-z0-9]\.)%s(?![a-z0-9])" % re.escape(w))     # news.acme.in is not about acme
+    word = named(kw)
+    split_off = [named(k) for k, p, _m in memories() if k != kw and _words(p)[0] == kw]             # acme_chatbot's actions are not acme_site's
+    out = []
+    for r in db.execute("select id, ts, status, op, summary, why, request_id, tool, project from ledger where ts > ? and op not like 'local:%' "
+                        "and op not in ('Write','Edit','NotebookEdit') and op not like 'claude%' order by ts", (since,)):
+        text = (r[4] or "").lower()
+        if r[7].startswith("mcp__"):
+            text = text.partition(" ")[2]                    # the service used (cpanel, hostinger...) is not the subject
+        if word.search(text) and not any(w.search(text) for w in split_off) and (not project or r[8].lower() == project.lower()):
+            out.append(r[:7])
     return out
 
 
-def _since_rows(db, keyword: str, since: str):
-    """Outward-facing actions (not local file edits) whose text names the keyword as a whole word, oldest first.
-    The project folder is not used: work on one product often happens in sessions started from another folder."""
-    word = re.compile(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(keyword.lower()))
-    rows = db.execute("select id, ts, status, op, summary, why, request_id from ledger where ts > ? and op not like 'local:%' "
-                      "and op not in ('Write','Edit','NotebookEdit') and op not like 'claude%' order by ts", (since,)).fetchall()
-    return [r for r in rows if word.search((r[4] or "").lower())]
-
-
-def behind(db, hint: str) -> list:
-    """[(memory file name, n actions since last edit)] for memories whose keyword appears in `hint` (cwd and project key)."""
-    hint = hint.lower()
+def behind(db, hint: str, cwd: str = "") -> list:
+    """[(memory file name, n actions since last edit)]. A memory named in `hint` (cwd and project key) counts every action about it;
+    any other counts only what sessions started in this folder did, so work run from a parent folder is noticed too."""
+    here = config.project_key(cwd or hint)
     out = []
     for kw, p, mod in memories():
-        if kw not in hint:
-            continue
-        n = len(_since_rows(db, kw, mod))
+        n = len(_since_rows(db, kw, mod, "" if kw in hint.lower() else here))
         if n > STALE_ACTIONS:
             out.append((p.name, n))
     return out
 
 
-def staleness_line(db, hint: str) -> str:
-    rows = behind(db, hint)
+def staleness_line(db, hint: str, cwd: str = "") -> str:
+    rows = behind(db, hint, cwd)
     if not rows:
         return ""
     return "Memory notice: " + "; ".join("%s is %d outward actions behind" % r for r in rows) + ". Run `evenfall handoff` for a draft update."

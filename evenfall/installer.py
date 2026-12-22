@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import _compat, brief, config
 
-EVENTS = {"SessionStart": ("start", 10), "PreCompact": ("sync", 5), "SessionEnd": ("end", 5)}
+EVENTS = {"SessionStart": ("start", 10), "PreCompact": ("sync", 5), "SessionEnd": ("end", 5), "UserPromptSubmit": ("nudge", 5)}
 LABEL = "com.evenfall.sync"                                    # launchd
 PLIST = Path.home() / "Library" / "LaunchAgents" / (LABEL + ".plist")
 TASK = "evenfall-sync"                                         # Task Scheduler
@@ -31,7 +31,11 @@ def install_hooks(settings=None, uninstall: bool = False) -> str:
         settings.parent.mkdir(parents=True, exist_ok=True)
     hooks = d.setdefault("hooks", {})
     for ev, (arg, timeout) in EVENTS.items():
-        kept = [g for g in hooks.get(ev, []) if not any(brief.is_hook_command(h.get("command", "")) for h in g.get("hooks", []))]
+        kept = []                                                # drop only our own entries; other hooks, even in the same group, stay
+        for g in hooks.get(ev, []):
+            rest = [h for h in g.get("hooks", []) if not brief.is_hook_command(h.get("command", ""))]
+            if rest:
+                kept.append(dict(g, hooks=rest))
         if not uninstall:
             kept.append({"hooks": [{"type": "command", "command": brief.shell_command("hook", arg), "timeout": timeout}]})
         if kept:
