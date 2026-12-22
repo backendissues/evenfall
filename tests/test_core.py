@@ -1,7 +1,9 @@
+import base64
 import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,7 +11,7 @@ from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from evenfall import brief, cli, config, design, doctor, handoff, hooks, index, ingest, installer, ledger, prefs, shell, wal  # noqa: E402
+from evenfall import brief, cli, config, design, doctor, handoff, hooks, index, ingest, installer, ledger, media, prefs, shell, wal  # noqa: E402
 from evenfall import redact as redact_mod  # noqa: E402
 from evenfall.redact import redact, redact_line  # noqa: E402
 
@@ -58,6 +60,19 @@ class RedactTests(unittest.TestCase):
                   'password="hunter2hunter2"', "API_KEY=abc123def456", "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----",
                   "ghp_" + "a1B2c3D4e5" * 4]:
             self.assertIn("[REDACTED:", redact(s), s)
+
+    def test_passwords_written_in_a_sentence_are_removed(self):
+        for s, secret in [("the password is hunter2x", "hunter2x"), ("dev data, password Rainy#Day88, port 8080", "Rainy#Day88"),
+                          ("log in with password `Tr0ub4dor`", "Tr0ub4dor"), ("change the password to blue42sky.", "blue42sky"),
+                          ("Password Ab#12345.", "Ab#12345")]:
+            self.assertIn("[REDACTED:secret:", redact(s), s)
+            self.assertNotIn(secret, redact(s))
+            raw = json.dumps({"a": "hi\n" + s})
+            self.assertNotIn(secret, json.loads(redact_line(raw))["a"])
+            self.assertEqual(redact(redact(s)), redact(s))                    # running it again changes nothing
+        for s in ['textbox "Password" ref_21 link', "password field2 is empty", "password sha256 hash", "the password is required",
+                  "password reset for jo1@acme.example", "the password is stored in /etc/app2/conf", "password is at least 12 characters"]:
+            self.assertEqual(redact(s), s)
 
     def test_identifiers_and_prose_kept(self):
         keep = ["commit 602dff0 fixed it", "sha " + "9f2b7c1d4e5a60b8c3d2e1f0a9b8c7d6" * 2, "max_tokens: 100000",
@@ -513,6 +528,91 @@ class AuthorshipTests(Base):
         self.assertEqual(asked, ["try both", "try both"])
         self.assertEqual(db.execute("select count(*) from design_rules where text like '%red header%'").fetchone()[0], 0)
         self.assertIn("asked: try both", (config.STATE / "briefs" / "-tmp-proj.txt").read_text(encoding="utf-8"))
+
+
+class MediaTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.img = base64.b64encode(os.urandom(6000)).decode()
+
+    def shot(self, img, n=0):
+        return json.dumps({"type": "user", "timestamp": "2026-11-06T10:00:00.000Z", "sessionId": "s1", "n": n,
+                           "message": {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": img}}]},
+                           "toolUseResult": {"file": {"base64": img}}})
+
+    def root_dir(self):
+        return config.ARCHIVE / config.machine_id()
+
+    def files(self):
+        return [p for p in (self.root_dir() / "media").rglob("*") if p.is_file()]
+
+    def test_a_repeated_image_is_stored_once_and_restores_exactly(self):
+        lines = [self.shot(self.img), self.shot(self.img, 1)]
+        write_src("a.jsonl", lines)
+        ingest.ingest_all()
+        self.assertEqual(len(self.files()), 1)
+        got = [r["l"] for r in self.records()]
+        self.assertTrue(all(self.img not in l for l in got))
+        self.assertEqual([media.restore(l, self.root_dir()) for l in got], lines)
+
+    def test_text_that_only_looks_like_base64_is_left_alone(self):
+        odd = json.dumps({"data": "A" * 2001})                                 # not valid base64
+        self.assertEqual(media.extract(odd, self.root_dir()), odd)
+
+    def test_lost_or_damaged_media_is_reported(self):
+        write_src("a.jsonl", [self.shot(self.img)])
+        ingest.ingest_all()
+        self.assertEqual(media.missing(self.root_dir()), [])
+        f = self.files()[0]
+        f.write_bytes(b"damaged")
+        self.assertEqual(media.missing(self.root_dir()), [f.name])
+        f.unlink()
+        self.assertEqual(media.missing(self.root_dir()), [f.name])
+
+    def old_archive(self):
+        """An archive written before media was split out and before sentence passwords were caught."""
+        w = ingest.Writers(config.machine_id())
+        lines = [self.shot(self.img), self.shot(self.img, 1), line("user", "the password is hunter2x ok")]
+        for i, l in enumerate(lines):
+            w.get("-tmp-proj", "2026-11-06").append({"i": "e%d" % i, "s": "-tmp-proj/a.jsonl", "g": 0, "o": i, "t": 1, "l": l})
+        w.close()
+        return lines
+
+    def test_compact_shrinks_redacts_and_keeps_the_old_copy(self):
+        lines = self.old_archive()
+        seg = next(config.ARCHIVE.rglob("*.seg")); before = seg.read_bytes()
+        r = ingest.compact()
+        self.assertEqual((r["records"], r["redacted"]), (3, 1))
+        self.assertLess(r["after"], r["before"] / 5)
+        self.assertEqual(next(Path(r["backup"]).rglob("*.seg")).read_bytes(), before)
+        got = [r["l"] for r in self.records()]
+        self.assertEqual([media.restore(l, self.root_dir()) for l in got[:2]], lines[:2])
+        self.assertNotIn("hunter2x", got[2])
+        again = ingest.compact()
+        self.assertEqual((again["redacted"], again["before"]), (0, again["after"]))
+
+    def test_compact_from_the_command_line_uses_workers(self):
+        lines = {}
+        for day in range(1, 7):                                                # enough segments to start worker processes
+            lines[day] = self.shot(self.img, day).replace("2026-11-06", "2026-11-0%d" % day)
+        w = ingest.Writers(config.machine_id())
+        for day, l in lines.items():
+            w.get("-tmp-proj", "2026-11-0%d" % day).append({"i": "e%d" % day, "s": "-tmp-proj/a.jsonl", "g": 0, "o": day, "t": 1, "l": l})
+        w.close()
+        env = dict(os.environ, EVENFALL_HOME=str(config.HOME), EVENFALL_SRC=str(config.SRC))
+        r = subprocess.run([sys.executable, brief.BIN, "compact"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("6 records checked", r.stdout)
+        self.assertEqual(len(self.files()), 1)                                 # six segments, one image
+        self.assertEqual([media.restore(x["l"], self.root_dir()) for x in self.records()], list(lines.values()))
+
+    def test_compact_leaves_the_archive_alone_if_a_record_does_not_read_back(self):
+        self.old_archive()
+        seg = next(config.ARCHIVE.rglob("*.seg")); before = seg.read_bytes()
+        with mock.patch.object(media, "restore", lambda l, root: l + "x"), mock.patch.object(media, "redact_line", lambda l: l), self.assertRaises(RuntimeError):
+            with mock.patch.object(media, "extract", mock.Mock(side_effect=[json.dumps({"n": i}) for i in range(9)])):
+                ingest.compact()
+        self.assertEqual(seg.read_bytes(), before)
 
 
 class IdleSyncTests(Base):

@@ -8,7 +8,7 @@ After a `/clear`, or three weeks away, a fresh session already knows where thing
 ## What it does
 
 - **Archive.** Every Claude Code transcript is copied into an append-only, hash-checked, zlib-compressed archive (`~/.evenfall`).
-  Secrets (keys, tokens, passwords) are replaced with `[REDACTED:type:hash]` before anything is stored.
+  Secrets (keys, tokens, passwords) are replaced with `[REDACTED:type:hash]` before anything is stored. Each screenshot is kept once.
 - **Search.** `evenfall find "<keywords>"` (BM25 over SQLite FTS5), `show <id>` for the full text and its neighbours.
 - **Decision ledger.** `evenfall actions` and `trace <id>` answer "why did we do that": each deploy, cron job or file write is linked to the
   request, the stated reason (`Why: ...`) and the result.
@@ -48,6 +48,11 @@ Set `cleanupPeriodDays` high in Claude Code's settings, or it may delete transcr
 The hook command is written as a quoted interpreter-plus-script path with forward slashes, so it works from Git Bash and
 from paths with spaces. The scheduled catch-up is optional: the resident watcher already captures sessions.
 
+## Upgrading from 2.0.0
+
+Run `evenfall compact` once. It stores repeated screenshots once, applies the current redaction rules to old sessions and rebuilds the index.
+The old archive is kept next to the new one until you delete it. Result ids change.
+
 ## Windows notes
 
 Windows support is covered by automated tests on `windows-latest` (file locking, crash recovery, path handling, hook and task
@@ -65,7 +70,7 @@ Claude is the translator: it turns your question into keywords and reads the res
 
 Reads Claude Code's transcript format, which can change. Search works best with keywords, not vague questions.
 Product folders are inferred from common project paths (`Desktop`, `Documents`, `Projects`, `code`, `dev`, `src`, `work`), written with `/` or `\\`.
-Screenshots are stored whole, so the archive is large until media de-duplication lands.
+Redaction works on patterns. A password in a sentence is caught when it follows the word "password" and looks like one; a bare one is not.
 
 ## Tests
 

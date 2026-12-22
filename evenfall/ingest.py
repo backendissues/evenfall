@@ -12,7 +12,7 @@ import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 
-from . import _compat, config, wal
+from . import _compat, config, media, wal
 from .redact import redact_line
 
 _TS = re.compile(r'"timestamp":"(\d{4}-\d{2}-\d{2})')
@@ -127,7 +127,7 @@ def _ingest_source(rel, path, project, cur, writers, stats) -> None:
                 pos += len(raw) + 1
                 if not raw.strip():
                     continue
-                text = redact_line(raw.decode("utf-8", "replace"), stats["redactions"])
+                text = redact_line(media.extract(raw.decode("utf-8", "replace"), config.ARCHIVE / writers.machine), stats["redactions"])
                 m = _TS.search(text)
                 day = m.group(1) if m else today
                 writers.get(project, day).append(
@@ -142,6 +142,19 @@ def _ingest_source(rel, path, project, cur, writers, stats) -> None:
             _crash_point("after_cursor")
     if base == off and rel not in cur:               # empty file: remember it so we do not rescan forever
         cur[rel] = {"off": 0, "gen": gen, "head": ""}
+
+
+def compact():
+    """Move media out of the existing archive and re-apply redaction. None if an ingest is running."""
+    lock = os.open(config.STATE / "lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        if not _compat.try_lock(lock):
+            return None
+        m = config.machine_id()
+        backup = config.HOME / ("archive-before-compact-" + time.strftime("%Y%m%d-%H%M%S")) / m
+        return dict(media.compact(config.ARCHIVE / m, backup), backup=str(backup.parent))
+    finally:
+        os.close(lock)
 
 
 def ingest_all() -> dict:

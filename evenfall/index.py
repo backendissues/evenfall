@@ -112,12 +112,17 @@ def results_from(d: dict):
                 yield b["tool_use_id"], 1 if b.get("is_error") else 0, _clip(_flat(b.get("content")), 300, 100)
 
 
-def index_all(db: sqlite3.Connection = None) -> dict:
-    """One pass at a time: the watcher, hooks and manual runs all queue on this lock."""
+def index_all(db: sqlite3.Connection = None, fresh: bool = False) -> dict:
+    """One pass at a time: the watcher, hooks and manual runs all queue on this lock. `fresh` starts from an empty index."""
     config.STATE.mkdir(parents=True, exist_ok=True)
     lock = os.open(config.STATE / "index.lock", os.O_WRONLY | os.O_CREAT, 0o600)
     try:
         _compat.lock(lock)
+        if fresh:
+            for suffix in ("", "-wal", "-shm"):
+                p = str(config.DB_PATH) + suffix
+                if os.path.exists(p):
+                    os.remove(p)
         return _index_all(db)
     finally:
         os.close(lock)

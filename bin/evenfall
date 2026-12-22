@@ -5,4 +5,5 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 from evenfall.cli import main
 
-main()
+if __name__ == "__main__":          # compact starts worker processes, which import this file again
+    main()

@@ -133,7 +133,7 @@ def cmd_status(a):
     db = index.connect()
     ev = db.execute("select count(*), max(ts) from events").fetchone()
     ch = db.execute("select count(*) from chunks").fetchone()[0]
-    arch = sum(p.stat().st_size for p in config.ARCHIVE.rglob("*.seg")) if config.ARCHIVE.exists() else 0
+    arch = sum(p.stat().st_size for p in config.ARCHIVE.rglob("*") if p.is_file()) if config.ARCHIVE.exists() else 0
     src = sum(p.stat().st_size for p in config.SRC.rglob("*.jsonl")) if config.SRC.exists() else 0
     dbs = config.DB_PATH.stat().st_size if config.DB_PATH.exists() else 0
     print("events %d, chunks %d, newest event %s" % (ev[0], ch, ev[1]))
@@ -151,8 +151,12 @@ def cmd_verify(a):
         if good != seg.stat().st_size:
             bad += 1
             print("TORN/CORRUPT TAIL:", seg, "valid", good, "size", seg.stat().st_size)
+    from . import media
+    lost = [h for m in config.ARCHIVE.glob("*") for h in media.missing(m)]
+    for h in lost:
+        print("MISSING OR DAMAGED MEDIA:", h)
     print("segments checked, %d records, %d with a bad tail" % (total, bad))
-    return 1 if bad else 0
+    return 1 if bad or lost else 0
 
 
 def cmd_handoff(a):
@@ -194,12 +198,20 @@ def cmd_watch(a):
 
 def cmd_rebuild(a):
     from . import brief
-    for suffix in ("", "-wal", "-shm"):
-        p = str(config.DB_PATH) + suffix
-        if os.path.exists(p):
-            os.remove(p)
+    print(index.index_all(fresh=True))
     (config.STATE / "briefs" / brief.STAMPS).unlink(missing_ok=True)      # row ids start over, so the old stamps mean nothing
-    cmd_index(a)
+    print("briefs:", brief.build_all(index.connect()))
+
+
+def cmd_compact(a):
+    r = ingest.compact()
+    if r is None:
+        print("another ingest is running; try again in a moment")
+        return 1
+    print("%d records checked, %d re-redacted: %.1f MB -> %.1f MB plus %.1f MB of media" % (
+        r["records"], r["redacted"], r["before"] / 1e6, r["after"] / 1e6, r["media"] / 1e6))
+    print("the old archive is kept at %s; delete it once you are happy" % r["backup"])
+    cmd_rebuild(a)
 
 
 def main(argv=None):
@@ -270,6 +282,7 @@ def main(argv=None):
     sp.add_parser("status").set_defaults(fn=cmd_status)
     sp.add_parser("verify").set_defaults(fn=cmd_verify)
     sp.add_parser("rebuild").set_defaults(fn=cmd_rebuild)
+    sp.add_parser("compact", help="store repeated screenshots once and re-apply redaction to the existing archive (keeps the old copy)").set_defaults(fn=cmd_compact)
     h = sp.add_parser("hook")
     h.add_argument("event", choices=["start", "sync", "end", "nudge"])
     h.set_defaults(fn=cmd_hook)

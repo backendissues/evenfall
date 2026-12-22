@@ -17,8 +17,14 @@ _KEY = re.compile(
     r"|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})")
 _AUTH = re.compile(r"(?i)\b(bearer|basic)(\s+)([A-Za-z0-9._~+/=\-]{16,})")
 _ASSIGN = re.compile(
-    r"(?i)(\b[A-Za-z0-9_.\-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|credential)[A-Za-z0-9_.\-]*)"
+    r"(?i)((?<!\[REDACTED:)\b[A-Za-z0-9_.\-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|credential)[A-Za-z0-9_.\-]*)"
     r"((?:\\?[\"'])?\s*[:=]\s*)((?:\\?[\"'])?)([^\s\"'\\,;}{\]\)]{6,})")
+# "the password is Abc#123" or "password Abc#123": no = or : to go by, so the value itself has to look like a password
+_PROSE = re.compile(
+    r"(?i)((?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))(?:password|passwd|passcode|passphrase|pwd)(?:\\?[\"'`*])*\s+(?:(is|was|to)\s+)?(?:\\?[\"'`*])*)"
+    r"([^\s\"'`,;(){}\[\]\\<>|]{6,64})")
+_HASH_NAME = re.compile(r"(?i)(?:sha|md|bcrypt|scrypt|argon|pbkdf|base|utf|aes|rsa|oauth|http)-?\d")
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # long mixed-case-with-digits blobs (base64-ish keys); pure hex has no uppercase+lowercase mix so it is skipped
 _BLOB = re.compile(
     r"(?<![A-Za-z0-9+/_\-])(?=[A-Za-z0-9+/_\-]{40,}(?![A-Za-z0-9+/_\-]))(?=[A-Za-z0-9+/_\-]*[A-Z])"
@@ -35,6 +41,14 @@ def _looks_secret(s: str) -> bool:
     if s.startswith("/") or s.count("/") >= 3 or re.match(r"[A-Za-z]:[\\/]", s) or s.count("\\") >= 2 or "__" in s or s.count("-") + s.count("_") >= 4:
         return False
     return _entropy(s) >= 4.5
+
+
+def _looks_password(s: str, stated: bool) -> bool:
+    """Letters and digits together; after a bare "password" also a symbol or mixed case, so ref_21 and field2 are left alone."""
+    if (not re.search(r"[A-Za-z]", s) or not re.search(r"\d", s) or s.startswith(("/", "~", "$", "http", "REDACTED")) or "://" in s
+            or _HASH_NAME.match(s) or _EMAIL.fullmatch(s)):
+        return False
+    return stated or bool(re.search(r"[#@!$%^&*+=?~]", s) or (re.search(r"[A-Z]", s) and re.search(r"[a-z]", s)))
 
 
 def _tok(kind: str, s: str) -> str:
@@ -64,6 +78,13 @@ def redact(text: str, counts: dict = None) -> str:
         bump("secret")
         return m.group(1) + m.group(2) + m.group(3) + _tok("secret", val)
 
+    def sub_prose(m):
+        val = m.group(3).rstrip(".:?")
+        if not _looks_password(val, bool(m.group(2))):
+            return m.group(0)
+        bump("secret")
+        return m.group(1) + _tok("secret", val) + m.group(3)[len(val):]
+
     def sub_blob(m):
         s = m.group(0)
         pre = ""
@@ -83,6 +104,7 @@ def redact(text: str, counts: dict = None) -> str:
     text = _KEY.sub(sub_simple("key"), text)
     text = _AUTH.sub(sub_auth, text)
     text = _ASSIGN.sub(sub_assign, text)
+    text = _PROSE.sub(sub_prose, text)
     text = _BLOB.sub(sub_blob, text)
     return text
 
